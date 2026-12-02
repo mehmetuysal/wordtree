@@ -139,9 +139,21 @@ COPY_RULE = (
     "branches: when a word appears there with children, give it a clearly different "
     "set of children here (COFFEE can come back, COFFEE > ESPRESSO, LATTE, MOCHA cannot)."
 )
-# ~35k tokens for the first 190 levels. Past this budget only the newest-numbered
-# levels are dropped from the prompt; the copy check still sees all of them.
-REFERENCE_CHAR_BUDGET = 400_000
+# Sending every approved level stops scaling at a few hundred (190 levels are
+# ~35k tokens, the old 400k-char budget ran out around 450). Each call now gets
+# a fixed-size selection instead, whatever the size of the workbook:
+#   stable prefix (prompt-cached): SYSTEM_PROMPT + data/style_guide.md + CANON_SIZE
+#     levels spread evenly over the game
+#   per call: the NEAREST_SIZE levels closest to the level's number, up to
+#     RELATED_SIZE levels using the request's words, and the approved branches
+#     of those words (at most RELATED_BRANCHES lines)
+# The copy check (_copied_branches) still compares against every approved level.
+CANON_SIZE = 30
+NEAREST_SIZE = 12
+RELATED_SIZE = 6
+RELATED_BRANCHES = 40
+# hard cap on the whole reference block, in case levels grow far beyond today's
+REFERENCE_CHAR_BUDGET = 120_000
 
 MAX_DEPTH = 6
 # Past this the tree doesn't fit on screen and the model can't keep that many
@@ -271,24 +283,154 @@ def _outline_words(node, depth=0, out=None):
     return out
 
 
-def _reference_system(levels):
-    """SYSTEM_PROMPT plus every approved level. The level text only changes when
-    a level is published or edited, so OpenAI's prompt cache keeps it cheap."""
+def _derived(key, build):
+    """Per-workbook-version memo for indexes built from reference_levels()."""
+    if _derived_cache.get("_key") != _references["key"]:
+        _derived_cache.clear()
+        _derived_cache["_key"] = _references["key"]
+    if key not in _derived_cache:
+        _derived_cache[key] = build()
+    return _derived_cache[key]
+
+
+_derived_cache = {}
+
+
+def _level_block(number, name, tree):
+    return f"# Level {number}" + (f" ({name})" if name else "") + "\n" + "\n".join(_outline_words(tree))
+
+
+def _canon(levels):
+    """CANON_SIZE levels spread evenly from the first to the last one."""
+    n = len(levels)
+    if n <= CANON_SIZE:
+        return list(levels)
+    picks = sorted({round(i * (n - 1) / (CANON_SIZE - 1)) for i in range(CANON_SIZE)})
+    return [levels[i] for i in picks]
+
+
+def _word_levels(levels):
+    """word -> numbers of the approved levels using it (root included)."""
+    index = {}
+    for number, _, tree in levels:
+        stack, seen = [tree], set()
+        while stack:
+            node = stack.pop()
+            word = (node.get("word") or "").strip().upper()
+            if word and word not in seen:
+                seen.add(word)
+                index.setdefault(word, []).append(number)
+            stack += node.get("children") or []
+    return index
+
+
+def _focus_words(*phrases):
+    """Uppercase lookup keys for a request, most specific first: each phrase as a
+    whole, then its longer single words (ANCIENT GREECE -> GREECE too)."""
+    out = []
+    for phrase in phrases:
+        w = (phrase or "").strip().upper()
+        if w and w != "?" and w not in out:
+            out.append(w)
+    for phrase in list(out):
+        for part in re.split(r"[\s\-]+", phrase):
+            if len(part) >= 4 and part not in out:
+                out.append(part)
+    return out
+
+
+STYLE_GUIDE_INTRO = (
+    "A style guide distilled from all approved levels of the game. It describes "
+    "the house style; the levels below show it."
+)
+
+
+def style_guide():
+    """The reviewed style guide from STYLE_GUIDE_PATH, re-read when the file changes."""
+    path = current_app.config.get("STYLE_GUIDE_PATH") or ""
+    if not os.path.isfile(path):
+        return ""
+    key = (path, os.path.getmtime(path))
+    if _style_guide["key"] != key:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        # the file's own header comment is for people, not for the model
+        text = re.sub(r"<!--.*?-->", "", text, flags=re.S).strip()
+        _style_guide.update(key=key, text=text)
+    return _style_guide["text"]
+
+
+_style_guide = {"key": None, "text": ""}
+
+
+def _reference_system(levels, *, number=None, focus=()):
+    """SYSTEM_PROMPT plus a fixed-size selection of the approved levels.
+
+    The style guide and the canon never change between calls, so they form the
+    prompt-cached prefix; the levels near `number` and the ones sharing `focus`
+    words follow. The size doesn't grow with the workbook.
+    """
     if not levels:
         return SYSTEM_PROMPT
-    blocks, used = [], 0
-    for number, name, tree in levels:
-        block = f"# Level {number}\n" + "\n".join(_outline_words(tree))
-        used += len(block)
-        if used > REFERENCE_CHAR_BUDGET:
-            current_app.logger.warning("ai references cut at level %s (char budget)", number)
-            break
-        blocks.append(block)
-    return (
-        SYSTEM_PROMPT + "\n\nThese are all the approved levels of the game. Match their "
-        "style, size and difficulty — the further a level is in the game, the bigger and "
-        "harder it is. " + COPY_RULE + "\n\n" + "\n\n".join(blocks)
+    canon = _derived("canon", lambda: _canon(levels))
+    branch_index = _derived("branches", lambda: _branch_index(levels))
+    word_levels = _derived("word_levels", lambda: _word_levels(levels))
+    by_number = _derived("by_number", lambda: {lv[0]: lv for lv in levels})
+
+    parts = [SYSTEM_PROMPT]
+    guide = style_guide()
+    if guide:
+        parts.append(STYLE_GUIDE_INTRO + "\n\n" + guide)
+    parts.append(
+        f"The game has {len(levels)} approved levels. Here is a fixed sample of "
+        f"{len(canon)} of them, from the first to the last: match their style, size "
+        "and difficulty — the further a level is in the game, the bigger and harder "
+        "it is. " + COPY_RULE + "\n\n" + "\n\n".join(_level_block(*lv) for lv in canon)
     )
+
+    shown = {lv[0] for lv in canon}
+    used = sum(len(p) for p in parts)
+
+    def add(title, blocks):
+        nonlocal used
+        kept = []
+        for block in blocks:
+            if used + len(block) > REFERENCE_CHAR_BUDGET:
+                current_app.logger.warning("ai references cut (char budget) in: %s", title)
+                break
+            kept.append(block)
+            used += len(block)
+        if kept:
+            parts.append(title + "\n\n" + "\n\n".join(kept))
+
+    if number:
+        near = [lv for lv in sorted(levels, key=lambda r: (abs(r[0] - number), r[0]))
+                if lv[0] not in shown][:NEAREST_SIZE]
+        shown |= {lv[0] for lv in near}
+        add(f"The approved levels closest to this one (level {number}), for its size "
+            "and difficulty:", [_level_block(*lv) for lv in sorted(near)])
+
+    words = _focus_words(*focus)
+    if words:
+        # levels using the most specific words first, nearer numbers breaking ties
+        score = {}
+        for rank, word in enumerate(words):
+            for n in word_levels.get(word, ()):
+                score[n] = min(score.get(n, rank), rank)
+        related = sorted((n for n in score if n not in shown),
+                         key=lambda n: (score[n], abs(n - (number or n)), n))[:RELATED_SIZE]
+        add("Approved levels that use words from this request — their branches are "
+            "taken, don't reproduce them:", [_level_block(*by_number[n]) for n in sorted(related)])
+
+        lines = []
+        for word in words:
+            for n, kids in branch_index.get(word, ()):
+                lines.append(f"{word} > {', '.join(sorted(kids))} (level {n})")
+        if lines:
+            add("Approved branches of words in this request. These exact sets of "
+                "children are taken; if you use one of these words with children, "
+                "give it different ones:", ["\n".join(lines[:RELATED_BRANCHES])])
+    return "\n\n".join(parts)
 
 
 def _branch_index(levels):
@@ -323,6 +465,98 @@ def _copied_branches(node, index):
     for child in node.get("children") or []:
         found += _copied_branches(child, index)
     return found
+
+
+def _tree_stats(tree):
+    """Shape numbers of one level, for the style guide."""
+    words = phrases = leaves = single = 0
+    depth, fanouts = 0, []
+    stack = [(tree, 1)]
+    while stack:
+        node, d = stack.pop()
+        kids = node.get("children") or []
+        word = (node.get("word") or "").strip()
+        words += 1
+        phrases += bool(re.search(r"[\s\-]", word))
+        depth = max(depth, d)
+        if kids:
+            fanouts.append(len(kids))
+            single += len(kids) == 1
+        else:
+            leaves += 1
+        stack += [(k, d + 1) for k in kids]
+    return {
+        "words": words, "depth": depth, "root": len(tree.get("children") or []),
+        "phrases": phrases / words, "leaves": leaves / words,
+        "max_fanout": max(fanouts, default=0), "single": single / max(1, len(fanouts)),
+    }
+
+
+def style_stats(levels, bands=4):
+    """Exact shape numbers per stretch of the game, as a markdown table."""
+    rows = []
+    size = max(1, -(-len(levels) // bands))
+    for i in range(0, len(levels), size):
+        chunk = levels[i:i + size]
+        st = [_tree_stats(t) for _, _, t in chunk]
+        med = lambda k: median(x[k] for x in st)
+        rows.append(
+            f"| {chunk[0][0]}–{chunk[-1][0]} | {len(chunk)} | {med('words'):.0f} "
+            f"({min(x['words'] for x in st)}–{max(x['words'] for x in st)}) | {med('depth'):.0f} "
+            f"| {med('root'):.0f} | {med('max_fanout'):.0f} | {med('single'):.0%} "
+            f"| {med('leaves'):.0%} | {med('phrases'):.0%} |"
+        )
+    return (
+        "Medians per level. Shares are of that level's words (leaves, phrases) or of its "
+        "parents (one child).\n\n"
+        "| Levels | Count | Words (range) | Depth | Root branches | Widest node "
+        "| Parents with one child | Leaves | Phrase words |\n"
+        "|---|---|---|---|---|---|---|---|---|\n" + "\n".join(rows)
+    )
+
+
+GUIDE_PROMPT = (
+    "Below are approved levels of the game (a sample spread over the whole game when "
+    "there are many) and exact shape numbers for each stretch of it. Write the house "
+    "style guide that another model will read before designing new levels. It replaces "
+    "showing that model every level, so it must capture what makes these levels what "
+    "they are. Write in English, as direct instructions, in markdown with these "
+    "sections: Shape of a level; How a child belongs to its parent (each kind of link "
+    "with two or three real examples taken from the levels, written PARENT > CHILD); "
+    "Choosing words (single words vs phrases, proper nouns, concrete vs abstract, "
+    "difficulty of vocabulary); How levels change across the game (early vs late, use "
+    "the numbers); What approved levels never do. Only state what the levels actually "
+    "show — no generic advice. Keep it under 900 words. Don't repeat the numbers table, "
+    "it is appended to the guide as it is. Don't list whole levels. Never contradict "
+    "the uniqueness rule: inside one level every word appears once and fits exactly "
+    "one parent; only across different levels may words repeat."
+)
+
+
+def build_style_guide(model=None):
+    """(markdown guide, number of levels used) from the approved levels."""
+    levels = reference_levels()
+    if not levels:
+        raise AIFailed("No approved levels found — nothing to learn the style from.")
+    sample, used = [], 0
+    # every level while they fit, an even spread once they don't
+    step = max(1, -(-sum(len(_level_block(*lv)) for lv in levels) // 300_000))
+    for lv in levels[::step]:
+        block = _level_block(*lv)
+        used += len(block)
+        sample.append(block)
+    stats = style_stats(levels)
+    schema = {
+        "type": "object",
+        "properties": {"guide": {"type": "string"}},
+        "required": ["guide"],
+        "additionalProperties": False,
+    }
+    prompt = GUIDE_PROMPT + "\n\nShape numbers:\n" + stats + "\n\nLevels:\n\n" + "\n\n".join(sample)
+    guide = _complete(prompt, schema, "style_guide", model=model).get("guide", "").strip()
+    if not guide:
+        raise AIFailed("The model returned an empty style guide.")
+    return guide + "\n\n## Shape numbers (computed from the levels, exact)\n\n" + stats + "\n", len(sample)
 
 
 class AIUnavailable(RuntimeError):
@@ -432,7 +666,7 @@ def _cap_words(node, limit):
     return node
 
 
-def generate_tree(topic, *, words=40, depth=4, hide_from_depth=1, model=None):
+def generate_tree(topic, *, words=40, depth=4, hide_from_depth=1, number=None, model=None):
     """Generate a level tree for a topic, shaped like the approved levels."""
     words = max(5, min(MAX_GENERATED_WORDS, words))
     branches = "2 or 3" if words < 20 else "4 to 7"
@@ -448,7 +682,8 @@ def generate_tree(topic, *, words=40, depth=4, hide_from_depth=1, model=None):
         "or any word higher up the tree. " + UNIQUE_RULE + " " + COPY_RULE
     )
     levels = reference_levels()
-    system, index = _reference_system(levels), _branch_index(levels)
+    system = _reference_system(levels, number=number, focus=[topic])
+    index = _derived("branches", lambda: _branch_index(levels))
 
     def attempt(extra_banned=(), copied=()):
         text = prompt
@@ -466,9 +701,16 @@ def generate_tree(topic, *, words=40, depth=4, hide_from_depth=1, model=None):
     tree, rejected, copied = attempt()
     if rejected or copied:
         retry = attempt(set(rejected), copied)
-        if len(retry[1]) + len(retry[2]) < len(rejected) + len(copied):
+        # fewer problems only wins if the retry is still a full level: once it
+        # came back as 4 words instead of 73, which has no problems either
+        if (len(retry[1]) + len(retry[2]) < len(rejected) + len(copied)
+                and _count_words(retry[0]) >= 0.6 * _count_words(tree)):
             tree, rejected, copied = retry
     return tree, copied
+
+
+def _count_words(node):
+    return 1 + sum(_count_words(c) for c in node.get("children") or [])
 
 
 def _shape_depth(shape):
@@ -498,7 +740,8 @@ def _fit_shape(raw, shape):
     return node
 
 
-def regenerate_branch(word, shape, *, path=None, avoid=None, keep_word=False, topic="", model=None):
+def regenerate_branch(word, shape, *, path=None, avoid=None, keep_word=False, topic="",
+                      number=None, model=None):
     """Re-generate a node and its whole subtree, keeping the existing shape.
 
     `word` may be empty — an unnamed node the editor wants filled in. `shape` is
@@ -543,7 +786,10 @@ def regenerate_branch(word, shape, *, path=None, avoid=None, keep_word=False, to
     lines.append(UNIQUE_RULE)
     lines.append(COPY_RULE)
     levels = reference_levels()
-    system, index = _reference_system(levels), _branch_index(levels)
+    # the word itself and its parents first, then the rest of the level
+    focus = [word, *reversed(parents), topic, *(avoid or [])]
+    system = _reference_system(levels, number=number, focus=focus)
+    index = _derived("branches", lambda: _branch_index(levels))
 
     def attempt(extra_banned=(), copied=()):
         prompt = list(lines)

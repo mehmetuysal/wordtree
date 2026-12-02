@@ -21,6 +21,10 @@ let editingId = null;    // node currently being renamed inline
 let onChange = () => {};          // set by app.js — fires on any tree/meta edit
 let onSuggest = null;             // set by app.js — async (node, path) => string[]
 let onRegenerate = null;          // set by app.js — async (node, opts) => {word, children}
+let onOpenLevel = null;           // set by app.js — (levelId) => void
+
+let usage = {};                   // WORD -> [[levelId, number, name], ...] for the whole library
+let usageSelf = null;             // id of the open level, left out of its own usage
 
 /* ============================ tree utils ============================ */
 
@@ -134,6 +138,65 @@ const el = (tag, cls, text) => {
   return e;
 };
 
+/* ============================ cross-level usage ============================ */
+
+/** The other levels that already use this word. */
+function usedElsewhere(word) {
+  const w = (word || "").trim().toUpperCase();
+  return w ? (usage[w] || []).filter(([id]) => id !== usageSelf) : [];
+}
+function usageTitle(word, levels) {
+  const list = levels.slice(0, 12).map(([, num, name]) => num + " · " + (name || "Level " + num));
+  if (levels.length > 12) list.push("… and " + (levels.length - 12) + " more");
+  return (word || "").trim().toUpperCase() + " is also used in " + levels.length +
+    " other level" + (levels.length > 1 ? "s" : "") + ":\n" + list.join("\n");
+}
+// past this many other levels a word is worn out: the badge turns red
+const USAGE_WARN = 10;
+
+/** Show or hide an info badge for the word; returns whether it shows. */
+function paintUsage(badge, word) {
+  const levels = usedElsewhere(word);
+  const many = levels.length > USAGE_WARN;
+  badge.classList.toggle("hiddenel", !levels.length);
+  badge.classList.toggle("many", many);
+  badge.textContent = many ? "!" : "i";
+  badge.title = !levels.length ? ""
+    : (many ? "Overused — in more than " + USAGE_WARN + " other levels. Consider a fresher word.\n\n" : "")
+      + usageTitle(word, levels) + "\n\nClick to open one.";
+  badge.onclick = levels.length ? e => { e.stopPropagation(); showUsage(badge, word); } : null;
+  return levels.length > 0;
+}
+
+let usagePop = null;
+function closeUsage() { if (usagePop) { usagePop.remove(); usagePop = null; } }
+function showUsage(anchor, word) {
+  closeUsage();
+  const levels = usedElsewhere(word);
+  const pop = el("div", "usage-pop");
+  pop.appendChild(el("div", "usage-head",
+    (word || "").trim().toUpperCase() + " — in " + levels.length + " other level" + (levels.length > 1 ? "s" : "")));
+  if (levels.length > USAGE_WARN) {
+    pop.appendChild(el("div", "usage-warn",
+      "Overused: more than " + USAGE_WARN + " other levels already have it. Consider a fresher word."));
+  }
+  levels.forEach(([id, num, name]) => {
+    const b = el("button", "usage-item");
+    b.append(el("span", "num", num), el("span", "", name || "Level " + num));
+    b.onclick = () => { closeUsage(); if (onOpenLevel) onOpenLevel(id); };
+    pop.appendChild(b);
+  });
+  pop.addEventListener("pointerdown", e => e.stopPropagation());
+  document.body.appendChild(pop);
+  const r = anchor.getBoundingClientRect();
+  pop.style.left = Math.max(8, Math.min(r.left, window.innerWidth - pop.offsetWidth - 8)) + "px";
+  pop.style.top = (r.bottom + pop.offsetHeight + 8 > window.innerHeight
+    ? Math.max(8, r.top - pop.offsetHeight - 6) : r.bottom + 6) + "px";
+  usagePop = pop;
+}
+document.addEventListener("pointerdown", closeUsage);
+document.addEventListener("keydown", e => { if (e.key === "Escape") closeUsage(); });
+
 /* ============================ node actions ============================
    Shared by the (currently hidden) row editor and the on-canvas toolbar, so
    both stay in sync. Each one leaves re-rendering to the caller's renderAll. */
@@ -220,6 +283,11 @@ function buildRow(container, node, depthIdx, parentId, index, siblings) {
     onChange();
   };
   row.appendChild(input);
+
+  const info = el("button", "usage-ic", "i");
+  info.addEventListener("pointerdown", e => e.stopPropagation());
+  paintUsage(info, node.word);
+  row.appendChild(info);
 
   const pill = el("button", "pill " + (node.hidden ? "pill-hidden" : "pill-shown"),
     node.hidden ? "hidden" : "shown");
@@ -313,8 +381,11 @@ function renderStats() {
     el("span", "", "depth " + maxDepth(tree)),
   );
   const dupes = duplicateWords(tree);
-  $("rows").querySelectorAll(".word-in").forEach(i =>
-    i.classList.toggle("dup", dupes.has(i.value.trim().toUpperCase())));
+  $("rows").querySelectorAll(".word-in").forEach(i => {
+    i.classList.toggle("dup", dupes.has(i.value.trim().toUpperCase()));
+    const info = i.nextElementSibling;
+    if (info && info.classList.contains("usage-ic")) paintUsage(info, i.value);
+  });
 
   const empty = countEmpty(tree);
   const msgs = [];
@@ -520,6 +591,12 @@ function renderPreview() {
           ? "This word is used more than once — the player can't tell where it goes"
           : "Double-click to rename · drag to move the branch · Alt+double-click to snap back";
       }
+      if (node.id !== editingId) {
+        const badge = el("span", "usage-badge", "i");
+        badge.addEventListener("pointerdown", e => e.stopPropagation());
+        badge.addEventListener("dblclick", e => e.stopPropagation());
+        if (paintUsage(badge, node.word)) d.appendChild(badge);
+      }
       if (node.id === selectedId && node.id !== editingId) {
         inner.appendChild(nodeToolbar(node, p));
       }
@@ -682,4 +759,15 @@ window.Designer = {
   onChange(fn) { onChange = fn; },
   onSuggest(fn) { onSuggest = fn; },
   onRegenerate(fn) { onRegenerate = fn; },
+  onOpenLevel(fn) { onOpenLevel = fn; },
+  /** Where each word is used across the library; `selfId` is the open level. */
+  setUsage(words, selfId) {
+    usage = words || {};
+    usageSelf = selfId;
+    closeUsage();
+    // repaint the badges without rebuilding the rows (typing keeps focus) and
+    // without redrawing a node that is being renamed in place
+    renderStats();
+    if (editingId === null) renderPreview();
+  },
 };

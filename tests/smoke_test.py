@@ -56,6 +56,24 @@ assert r.status_code == 201 and r.get_json()["number"] == 2, r.get_json()
 
 assert len(c.get("/api/levels").get_json()["levels"]) == 2
 
+# word usage: the asked words -> the levels that use them, from the word index
+def usage_of(*words):
+    r = c.post("/api/levels/word-usage", json={"words": list(words)})
+    assert r.status_code == 200, r.get_json()
+    return r.get_json()["words"]
+
+
+usage = usage_of("car", "ship", "")
+assert set(usage) == {"CAR"} and [u[1] for u in usage["CAR"]] == [1, 2], usage
+assert c.post("/api/levels/word-usage", json={"words": "car"}).status_code == 400
+# an edit moves the index with it, and the stored counts follow
+c.put(f"/api/levels/{lv['id']}", json={"tree": {"word": "vehicle", "children": [
+    {"word": "train", "hidden": True}, {"word": "boat", "hidden": True}, {"word": "train"}]}})
+usage = usage_of("CAR", "TRAIN")
+assert [u[1] for u in usage["CAR"]] == [2] and [u[1] for u in usage["TRAIN"]] == [1], usage
+summary = next(l for l in c.get("/api/levels").get_json()["levels"] if l["id"] == lv["id"])
+assert (summary["words"], summary["hidden"]) == (4, 2), summary
+
 # clashing level number must be rejected
 r = c.put(f"/api/levels/{lv['id']}", json={"number": 2})
 assert r.status_code == 400 and "already used" in r.get_json()["error"], r.get_json()
@@ -111,6 +129,22 @@ c.delete(f"/api/levels/{r.get_json()['id']}")
 assert c.delete("/api/levels/9999").status_code == 404
 c.delete(f"/api/levels/{lv['id']}")
 assert len(c.get("/api/levels").get_json()["levels"]) == 5, "4 left plus the locked one"
+assert lv["id"] not in [u[0] for u in usage_of("TRAIN").get("TRAIN", [])], "delete drops its index rows"
+
+# ---- levels saved before the word index existed are backfilled at startup
+with app.app_context():
+    from app import _backfill_level_index
+    from app.models import Level, LevelWord
+    db.session.execute(db.text(
+        "INSERT INTO levels (number, name, moves, coins, status, tree_json, locked, created_at, updated_at) "
+        "VALUES (77, 'Old', 30, 0, 'draft', '{\"word\": \"OLD\", \"children\": [{\"word\": \"oak\", \"hidden\": true}]}', "
+        "0, '2020-01-01 00:00:00', '2020-01-01 00:00:00')"))
+    db.session.commit()
+    _backfill_level_index(app)
+    old = db.session.execute(db.select(Level).filter_by(number=77)).scalar_one()
+    assert (old.word_total, old.hidden_total) == (2, 1), (old.word_total, old.hidden_total)
+    assert old.updated_at.year == 2020, "the backfill must not touch updated_at"
+    assert {w.word for w in old.word_rows} == {"OLD", "OAK"}
 
 # ---- ai without a key
 assert c.get("/api/ai/status").get_json() == {"configured": False, "model": ""}

@@ -7,6 +7,7 @@ Flask level designer for the Word Tree game. Python 3.11, virtualenv in `venv/`.
 ```bash
 ./venv/bin/python run.py                      # dev server on :5001
 ./venv/bin/python tests/smoke_test.py         # end-to-end API check (temp sqlite db)
+./venv/bin/python tests/ai_references_test.py # AI reference selection, no key needed
 FLASK_APP=run.py ./venv/bin/flask create-user NAME
 ```
 
@@ -84,13 +85,30 @@ role checks.
   (default `data/approved_levels.xlsx`) by `ai.reference_levels()`, cached per
   file mtime — not the database, so a server with no imported levels still
   generates in the house style. To change the references, update the workbook.
-- `generate_tree` and `regenerate_branch` send every reference level in the
-  system message (`_reference_system()`, ~48k tokens for 190 levels, kept as a
-  stable prefix so OpenAI's prompt cache applies; `cached=` in the log shows it).
-  Words may repeat across levels, branches may not: `_copied_branches()` flags a
-  branch whose children are 3/4 the same as an approved branch of the same word
-  (2+ shared, so LOCK > KEY pairs are fine), retries once, then returns `copied`
-  for the UI to warn about. Suggest and tree edit stay on the short `SYSTEM_PROMPT`.
+- `generate_tree` and `regenerate_branch` do **not** send every reference level
+  (that stopped fitting at ~450 levels). `_reference_system(levels, number, focus)`
+  builds a fixed-size system message (~12k tokens whether there are 190 or 2000
+  levels): stable, prompt-cached prefix = `SYSTEM_PROMPT` + `data/style_guide.md`
+  + `CANON_SIZE` levels spread evenly over the game; then the `NEAREST_SIZE`
+  levels closest to the level number, up to `RELATED_SIZE` levels using the
+  request's words (`_focus_words()`: topic, or the word, its parents and the rest
+  of the level) and their approved branches. Keep the prefix byte-identical
+  between calls (`tests/ai_references_test.py` checks it) or the cache misses.
+  Endpoints take a `number`; the UI sends the level's. Run
+  `tests/ai_references_test.py` after touching any of this.
+- `data/style_guide.md` is the house style in words, built by
+  `flask --app run build-style-guide` (one OpenAI call over the approved levels,
+  plus an exact numbers table computed locally) and then **reviewed by hand** —
+  it goes into every generation. The first version was corrected where it said
+  words may repeat inside a level. Rebuild and re-review when the workbook
+  changes noticeably; the `<!-- -->` header is stripped before sending.
+- Words may repeat across levels, branches may not: `_copied_branches()` checks
+  against **every** approved level (not just the selected ones), flags a branch
+  whose children are 3/4 the same as an approved branch of the same word (2+
+  shared, so LOCK > KEY pairs are fine), retries once, then returns `copied` for
+  the UI to warn about. A retry only wins if it has fewer problems *and* at least
+  60% of the first answer's words. Suggest and tree edit stay on the short
+  `SYSTEM_PROMPT`.
 - Level size comes from its number: `ai.size_for_level(n)` is the median word
   count and depth of the 9 approved levels nearest to `n`. The AI modal prefills
   from it and the batch uses it per level.
@@ -103,3 +121,15 @@ role checks.
 - `generate_tree` takes a target word count and a max depth, not a breadth; the
   schema only bounds depth and `_cap_words()` trims breadth-first at
   `ai.MAX_GENERATED_WORDS`. The JS mirrors that cap as `MAX_GENERATED_WORDS`.
+- Cross-level word usage comes from the `level_words` index (`LevelWord`: one row
+  per distinct word per level) plus stored `word_total`/`hidden_total` on
+  `levels`. A `before_flush` listener in `models.py` re-syncs both whenever a
+  level is created or its `tree_json` changes, so every write path stays covered;
+  levels from before the index are backfilled at startup
+  (`_backfill_level_index()`, Core update so `updated_at` is untouched).
+  `POST /api/levels/word-usage {words}` answers only the asked words; `app.js`
+  asks for the open tree's words (cached, debounced after edits, reset on every
+  library change) and passes them to `Designer.setUsage(words, currentId)`, which
+  repaints the ⓘ badges in both editors without rebuilding the rows; past
+  `USAGE_WARN` (10) other levels the badge turns into a red "!" (overused). Saved
+  levels only. At 2k levels: list ~20 ms, usage ~1 ms / ~13 KB.

@@ -16,6 +16,7 @@ const state = {
   aiUndo: null,        // the tree as it was before the last AI edit
   locked: false,       // the open level is an approved one: look, don't touch
   aiReady: false,
+  usage: {},           // WORD -> [[levelId, number, name], ...] across the library
 };
 
 /* ============================ helpers ============================ */
@@ -67,6 +68,49 @@ function markDirty(dirty = true) {
   badge.textContent = !dirty ? "saved"
     : state.currentId === null ? "new level — not saved yet" : "unsaved changes";
   $("btn-save").disabled = !dirty;
+  if (dirty) scheduleUsage();   // new words may have appeared
+}
+
+/* ============================ word usage ============================ */
+
+// Which other levels use the open tree's words. Only those words are asked
+// for, and each one once until the cache is reset by a library change.
+let usageTimer = null;
+
+function treeWords() {
+  const out = new Set();
+  (function walk(n) {
+    const w = (n.word || "").trim().toUpperCase();
+    if (w) out.add(w);
+    (n.children || []).forEach(walk);
+  })(Designer.getTree());
+  return [...out];
+}
+
+async function loadUsage({ reset = false } = {}) {
+  clearTimeout(usageTimer);
+  if (reset) {
+    state.usage = {};
+    Designer.setUsage(state.usage, state.currentId);
+  }
+  const cache = state.usage;
+  const missing = treeWords().filter(w => !(w in cache));
+  if (!missing.length) return;
+  try {
+    const { words } = await api("/api/levels/word-usage", {
+      method: "POST", body: JSON.stringify({ words: missing }),
+    });
+    missing.forEach(w => { cache[w] = words[w] || []; });
+  } catch (err) {   // only a hint: the editor works without the badges
+    console.warn("word usage", err);
+    return;
+  }
+  if (cache === state.usage) Designer.setUsage(state.usage, state.currentId);
+}
+
+function scheduleUsage() {
+  clearTimeout(usageTimer);
+  usageTimer = setTimeout(loadUsage, 400);
 }
 
 /* ============================ sidebar ============================ */
@@ -141,6 +185,7 @@ function renderSelectionFooter() {
 async function refreshList() {
   const { levels } = await api("/api/levels");
   state.levels = levels;
+  loadUsage({ reset: true });   // a save, import or delete can change any word's levels
   state.selected.forEach(id => { if (!levels.some(l => l.id === id)) state.selected.delete(id); });
   renderList();
 }
@@ -183,6 +228,7 @@ async function switchTo(id, { force = false } = {}) {
   Designer.setTree(level.tree);
   Designer.fitZoom();
   markDirty(false);
+  loadUsage({ reset: true });
   renderList();
   history.replaceState(null, "", `/?level=${level.id}`);
 }
@@ -455,6 +501,7 @@ async function runGenerate() {
         words: +$("ai-words").value,
         depth: +$("ai-depth").value,
         hideFromDepth: +$("ai-hide").value,
+        number: meta().number,
       }),
     });
     Designer.setTree(tree);
@@ -589,7 +636,7 @@ Designer.onRegenerate(async (node, { keepWord, path, shape, avoid }) => {
       // when it is the root — no word needed to press ↻
       body: JSON.stringify({
         word: (node.word || "").trim(), path, shape, avoid, keepWord,
-        topic: meta().name || "",
+        topic: meta().name || "", number: meta().number,
       }),
     });
     warnCopied(copied);
@@ -599,6 +646,8 @@ Designer.onRegenerate(async (node, { keepWord, path, shape, avoid }) => {
     return null;
   }
 });
+
+Designer.onOpenLevel(id => switchTo(id));
 
 /* ============================ collapsible panes ============================ */
 

@@ -20,6 +20,14 @@ def handle_failed(err):
     return jsonify(error=str(err)), 502
 
 
+def _number(data):
+    """The level number the request is for — picks the nearby reference levels."""
+    try:
+        return max(0, int(data.get("number") or 0)) or None
+    except (TypeError, ValueError):
+        return None
+
+
 @bp.get("/status")
 @login_required
 def status():
@@ -64,6 +72,7 @@ def generate_tree():
         words=words,
         depth=min(ai.MAX_DEPTH, max(2, int(data.get("depth") or 4))),
         hide_from_depth=max(0, int(data.get("hideFromDepth") or 1)),
+        number=_number(data),
         model=data.get("model"),
     )
     return jsonify(tree=tree, copied=copied)
@@ -111,7 +120,7 @@ def generate_level():
     if taken():
         return jsonify(error=f"Level {number} already exists."), 409
     words, depth = ai.size_for_level(number)
-    tree, copied = ai.generate_tree(topic, words=words, depth=depth)
+    tree, copied = ai.generate_tree(topic, words=words, depth=depth, number=number)
     if taken():   # someone saved that number while the AI was busy
         return jsonify(error=f"Level {number} was taken while generating."), 409
     level = Level(
@@ -148,6 +157,7 @@ def regenerate_branch():
         avoid=data.get("avoid") or [],
         keep_word=bool(data.get("keepWord")),
         topic=topic,
+        number=_number(data),
         model=data.get("model"),
     )
     return jsonify(node=node, copied=copied)

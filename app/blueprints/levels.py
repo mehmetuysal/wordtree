@@ -5,7 +5,7 @@ from flask import Blueprint, Response, abort, jsonify, request
 from flask_login import current_user, login_required
 
 from ..extensions import db
-from ..models import Level
+from ..models import Level, LevelWord
 
 bp = Blueprint("levels", __name__, url_prefix="/api/levels")
 
@@ -98,6 +98,34 @@ def handle_tree_error(err):
 def list_levels():
     rows = db.session.execute(db.select(Level).order_by(Level.number)).scalars().all()
     return jsonify(levels=[lv.to_summary() for lv in rows])
+
+
+MAX_USAGE_WORDS = 500
+
+
+@bp.post("/word-usage")
+@login_required
+def word_usage():
+    """`{"words": [...]}` -> each word with the levels using it, from the word
+    index. The editor only asks for the words of the open tree, so this stays
+    small however big the library gets."""
+    data = request.get_json(silent=True) or {}
+    words = data.get("words")
+    if not isinstance(words, list):
+        raise TreeError("`words` must be a list")
+    wanted = {str(w).strip().upper()[: LevelWord.MAX_LEN] for w in words[:MAX_USAGE_WORDS] if w}
+    wanted.discard("")
+    usage = {}
+    if wanted:
+        rows = db.session.execute(
+            db.select(LevelWord.word, Level.id, Level.number, Level.name)
+            .join(Level, Level.id == LevelWord.level_id)
+            .filter(LevelWord.word.in_(wanted))
+            .order_by(Level.number)
+        ).all()
+        for word, level_id, number, name in rows:
+            usage.setdefault(word, []).append([level_id, number, name or ""])
+    return jsonify(words=usage)
 
 
 @bp.get("/<int:level_id>")

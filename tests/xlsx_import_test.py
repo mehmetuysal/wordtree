@@ -132,7 +132,7 @@ with app.app_context():
     assert [r[0] for r in refs] == [1, 2, 7, 8, 9, 10], [r[:2] for r in refs]
     assert ai.size_for_level(1)[0] >= 5
     system = ai._reference_system(refs)
-    assert system.startswith(ai.SYSTEM_PROMPT) and "# Level 1\nFOOD\n  FRUIT\n    APPLE" in system
+    assert system.startswith(ai.SYSTEM_PROMPT) and "# Level 1 (Food)\nFOOD\n  FRUIT\n    APPLE" in system
     index = ai._branch_index(refs)
     copy = {"word": "MENU", "children": [{"word": "FOOD", "children": [
         {"word": "fruit"}, {"word": "ICE CREAM"}, {"word": "PIZZA"}]}]}

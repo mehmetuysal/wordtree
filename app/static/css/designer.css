@@ -206,6 +206,31 @@ body.dragging, body.dragging .node.draggable{cursor:grabbing}
 }
 .node-input:focus{outline:none}
 
+/* ---------- word used in other levels ---------- */
+.usage-ic,.usage-badge{
+  display:inline-flex;align-items:center;justify-content:center;flex:none;
+  width:18px;height:18px;border-radius:50%;border:none;cursor:pointer;
+  background:#e4eefc;color:#2c62b4;font:italic 700 11px/1 Georgia,serif;
+}
+.usage-ic:hover,.usage-badge:hover{background:#2c62b4;color:#fff}
+.usage-ic.many,.usage-badge.many{background:var(--danger);color:#fff;font-style:normal;font-family:inherit}
+.usage-ic.many:hover,.usage-badge.many:hover{background:#a8322a}
+.usage-warn{margin:0 4px 6px;padding:6px 8px;border-radius:7px;background:#fdf1f0;color:var(--danger);font-weight:600}
+.usage-badge{position:absolute;top:-7px;right:-7px;z-index:2;box-shadow:0 0 0 2px #fff}
+.level-locked .usage-ic,.level-locked .usage-badge{pointer-events:auto}
+.usage-pop{
+  position:fixed;z-index:60;min-width:200px;max-width:300px;max-height:320px;overflow:auto;
+  padding:6px;border-radius:11px;background:var(--paper);border:1px solid var(--line);
+  box-shadow:0 10px 24px rgba(63,58,77,.2);font-size:12.5px;
+}
+.usage-head{padding:4px 8px 6px;font-weight:700;color:var(--ink-soft)}
+.usage-item{
+  display:flex;gap:8px;width:100%;padding:6px 8px;border:none;border-radius:7px;
+  background:none;color:var(--ink);font:inherit;text-align:left;cursor:pointer;
+}
+.usage-item:hover{background:var(--field)}
+.usage-item .num{min-width:28px;font-weight:700;color:var(--purple-deep)}
+
 /* ---------- on-canvas node toolbar ---------- */
 .node-tools{
   position:absolute;z-index:6;display:flex;align-items:center;gap:3px;

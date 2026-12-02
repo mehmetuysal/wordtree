@@ -58,3 +58,6 @@ class Config:
     # so a server with an empty database still generates in the house style
     APPROVED_LEVELS_PATH = os.environ.get(
         "APPROVED_LEVELS_PATH", str(BASE_DIR / "data" / "approved_levels.xlsx"))
+    # reviewed house-style notes for the AI, built by `flask build-style-guide`
+    STYLE_GUIDE_PATH = os.environ.get(
+        "STYLE_GUIDE_PATH", str(BASE_DIR / "data" / "style_guide.md"))
